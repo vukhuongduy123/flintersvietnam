@@ -40,10 +40,3 @@ test {
 kotlin {
 	jvmToolchain(25)
 }
-
-tasks.withType(JavaExec).configureEach {
-	jvmArgs(
-			'-XX:StartFlightRecording=filename=build/profile.jfr,settings=profile,dumponexit=true',
-			'-XX:+FlightRecorder'
-			)
-}
