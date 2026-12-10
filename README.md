@@ -65,8 +65,7 @@ docker build -t campaign-csv-bench:java25-alpine .
 ```
 Run the container with volume mounts for your input data and output directory:
 ```bash
-docker run --rm \
-  campaign-csv-bench:java25-alpine --input /data/campaigns_1gb.csv --out-dir /app/output
+docker run --rm   campaign-csv-bench:java25-alpine
 ```
 *(In Windows PowerShell, replace `$(pwd)` with `${PWD}`.)*
 
