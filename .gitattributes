@@ -1,1 +1,2 @@
+*.csv filter=lfs diff=lfs merge=lfs -text
 requirement/ad_data.csv/ad_data.csv filter=lfs diff=lfs merge=lfs -text
