@@ -5,11 +5,16 @@ import de.siegmar.fastcsv.reader.HeaderValidator
 import de.siegmar.fastcsv.reader.NamedCsvRecord
 import de.siegmar.fastcsv.reader.NamedCsvRecordHandler
 import de.siegmar.fastcsv.writer.CsvWriter
+import java.io.IOException
 import java.math.BigDecimal
 import java.math.RoundingMode
 import java.nio.file.Files
+import java.nio.file.InvalidPathException
 import java.nio.file.Path
 import java.util.Locale
+import java.util.concurrent.atomic.LongAdder
+import java.util.logging.Level
+import java.util.logging.Logger
 
 private data class Accumulator(
   var impressions: Long = 0L,
@@ -19,11 +24,15 @@ private data class Accumulator(
 )
 
 class CampaignCsvProcessor {
+  private val logger = Logger.getLogger(javaClass.name)
+  private val skippedRows = LongAdder()
+
   private val requiredHeaders =
     arrayOf("campaign_id", "date", "impressions", "clicks", "spend", "conversions")
 
   fun process(inputPath: Path, outputPath: Path): Int {
-    require(Files.isRegularFile(inputPath)) { "Input file does not exist: $inputPath" }
+    validateInputFile(inputPath)
+    validateOutputPath(outputPath)
 
     val campaigns = HashMap<String, Accumulator>()
     val handler =
@@ -33,32 +42,124 @@ class CampaignCsvProcessor {
 
     var totalProcessedRow = 0
 
-    CsvReader.builder().build(handler, inputPath).use { csv ->
-      for (record in csv) {
-        totalProcessedRow += 1
-        accumulate(record, campaigns)
+    try {
+      CsvReader.builder().build(handler, inputPath).use { csv ->
+        for (record in csv) {
+          if (accumulate(record, campaigns)) {
+            totalProcessedRow += 1
+          } else {
+            skippedRows.increment()
+          }
+        }
       }
+    } catch (e: IOException) {
+      throw IllegalStateException("I/O error while reading input CSV: $inputPath", e)
     }
 
-    Files.createDirectories(outputPath)
-    writeTop10Ctr(outputPath.resolve("top10_ctr.csv"), campaigns)
-    writeTop10Cpa(outputPath.resolve("top10_cpa.csv"), campaigns)
+    if (skippedRows.sum() > 0L) {
+      logger.warning("Completed processing with ${skippedRows.sum()} skipped malformed row(s).")
+    }
+
+    try {
+      Files.createDirectories(outputPath)
+      writeTop10Ctr(outputPath.resolve("top10_ctr.csv"), campaigns)
+      writeTop10Cpa(outputPath.resolve("top10_cpa.csv"), campaigns)
+    } catch (e: IOException) {
+      throw IllegalStateException("Failed to write output CSV files to: $outputPath", e)
+    }
 
     return totalProcessedRow
   }
 
-  private fun accumulate(record: NamedCsvRecord, campaigns: MutableMap<String, Accumulator>) {
-    val campaignId = record.getField("campaign_id").trim()
-    val impressions = record.getField("impressions").toLong()
-    val clicks = record.getField("clicks").toLong()
-    val spendCents = BigDecimal(record.getField("spend"))
-    val conversions = record.getField("conversions").toLong()
+  private fun validateInputFile(inputPath: Path) {
+    require(Files.exists(inputPath)) { "Input file does not exist: $inputPath" }
+    require(Files.isRegularFile(inputPath)) { "Input path is not a regular file: $inputPath" }
+    require(Files.isReadable(inputPath)) { "Input file is not readable: $inputPath" }
+    require(Files.size(inputPath) > 0L) { "Input file is empty: $inputPath" }
+  }
 
-    val acc = campaigns.getOrPut(campaignId) { Accumulator() }
-    acc.impressions = Math.addExact(acc.impressions, impressions)
-    acc.clicks = Math.addExact(acc.clicks, clicks)
-    acc.spendCents = acc.spendCents.plus(spendCents)
-    acc.conversions = Math.addExact(acc.conversions, conversions)
+  private fun validateOutputPath(outputPath: Path) {
+    if (Files.exists(outputPath)) {
+      require(Files.isDirectory(outputPath)) {
+        "Output path exists and is not a directory: $outputPath"
+      }
+    } else {
+      try {
+        outputPath.toString()
+      } catch (e: InvalidPathException) {
+        throw IllegalArgumentException("Invalid output path: $outputPath", e)
+      }
+    }
+  }
+
+  private fun accumulate(
+    record: NamedCsvRecord,
+    campaigns: MutableMap<String, Accumulator>,
+  ): Boolean {
+    return try {
+      val rawCampaignId = record.getField("campaign_id")
+      val campaignId = rawCampaignId.trim()
+      if (campaignId.isEmpty()) {
+        logger.fine("Skipping row ${record.startingLineNumber}: blank campaign_id")
+        return false
+      }
+
+      val impressions = parseNonNegativeLong(record.getField("impressions"), "impressions")
+      val clicks = parseNonNegativeLong(record.getField("clicks"), "clicks")
+      val conversions = parseNonNegativeLong(record.getField("conversions"), "conversions")
+      val spendCents = parseSpendToCents(record.getField("spend"))
+
+      if (clicks > impressions) {
+        logger.fine(
+          "Skipping row ${record.startingLineNumber} for campaign '$campaignId': clicks ($clicks) > impressions ($impressions)"
+        )
+        return false
+      }
+
+      val acc = campaigns.getOrPut(campaignId) { Accumulator() }
+      acc.impressions = Math.addExact(acc.impressions, impressions)
+      acc.clicks = Math.addExact(acc.clicks, clicks)
+      acc.conversions = Math.addExact(acc.conversions, conversions)
+      acc.spendCents = acc.spendCents.add(spendCents)
+
+      true
+    } catch (e: IllegalArgumentException) {
+      logger.log(Level.FINE, "Skipping malformed row ${record.startingLineNumber}: ${e.message}", e)
+      false
+    } catch (e: ArithmeticException) {
+      logger.log(
+        Level.WARNING,
+        "Skipping row ${record.startingLineNumber} due to numeric overflow",
+        e,
+      )
+      false
+    } catch (e: RuntimeException) {
+      logger.log(Level.WARNING, "Skipping unexpected row ${record.startingLineNumber}", e)
+      false
+    }
+  }
+
+  private fun parseNonNegativeLong(raw: String?, fieldName: String): Long {
+    val trimmed = raw?.trim().orEmpty()
+    require(trimmed.isNotEmpty()) { "Missing $fieldName" }
+    val value =
+      trimmed.toLongOrNull() ?: throw IllegalArgumentException("Invalid $fieldName: '$trimmed'")
+    require(value >= 0L) { "Negative $fieldName not allowed: $value" }
+    return value
+  }
+
+  private fun parseSpendToCents(raw: String?): BigDecimal {
+    val trimmed = raw?.trim().orEmpty()
+    require(trimmed.isNotEmpty()) { "Missing spend" }
+    val parsed =
+      try {
+        BigDecimal(trimmed)
+      } catch (e: NumberFormatException) {
+        throw IllegalArgumentException("Invalid spend value: '$trimmed'", e)
+      }
+    require(parsed >= BigDecimal.ZERO) { "Negative spend not allowed: $parsed" }
+    // Convert spend in dollars to cents so downstream movePointLeft(2) yields exact dollars
+    return parsed.multiply(BigDecimal.valueOf(100))
   }
 
   private fun writeTop10Ctr(output: Path, campaigns: Map<String, Accumulator>) {
