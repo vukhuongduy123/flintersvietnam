@@ -1,4 +1,4 @@
-package duyvu.flintersvietnam
+package flintersvietnam
 
 import de.siegmar.fastcsv.reader.CsvReader
 import de.siegmar.fastcsv.reader.HeaderValidator

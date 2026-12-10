@@ -1,4 +1,4 @@
-package duyvu.flintersvietnam
+package flintersvietnam
 
 import com.github.ajalt.clikt.core.CliktCommand
 import com.github.ajalt.clikt.core.main

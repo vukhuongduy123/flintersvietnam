@@ -4,12 +4,12 @@
 FROM eclipse-temurin:25-jdk-alpine AS builder
 WORKDIR /workspace
 
-COPY gradlew settings.gradle.kts build.gradle.kts ./
+COPY gradlew settings.gradle build.gradle ./
 COPY gradle ./gradle
 RUN chmod +x ./gradlew && ./gradlew dependencies --no-daemon
 
 COPY src ./src
-RUN ./gradlew shadowJar --no-daemon
+RUN ./gradlew shadowJar --no-daemon --stacktrace
 
 # Stage 2: Minimal Alpine JRE runtime + baked input + peak RAM benchmark
 FROM eclipse-temurin:25-jre-alpine AS runtime
